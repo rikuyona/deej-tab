@@ -98,7 +98,7 @@ class Helper:
             proc = self.proc
             rid = self.next_id
             self.next_id += 1
-            slot = {"ev": threading.Event(), "res": None}
+            slot = {"ev": threading.Event(), "res": None, "proc": proc}
             self.waiting[rid] = slot
             try:
                 self.proc.stdin.write((json.dumps(dict(args, id=rid, cmd=cmd)) + "\n").encode("utf-8"))
@@ -108,7 +108,8 @@ class Helper:
                 self._kill()
                 raise HelperError(f"補助プログラムに送れません: {e}")
         if not slot["ev"].wait(timeout):
-            self.waiting.pop(rid, None)
+            with self.lock:
+                self.waiting.pop(rid, None)
             self._missed(proc)
             raise HelperError(f"補助プログラムの返事がありません ({cmd})")
         res = slot["res"] or {"error": "補助プログラムが終了しました"}
@@ -131,6 +132,11 @@ class Helper:
     def _kill(self):
         self.failed_at = time.monotonic()
         try:
+            if self.proc and self.proc.stdin and not self.proc.stdin.closed:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
             self.proc.kill()
         except Exception:
             pass
@@ -149,25 +155,33 @@ class Helper:
                     except Exception as e:
                         log.warning("補助プログラムからの知らせの処理に失敗: %s", e)
                 continue
-            if proc is self.proc:
-                # 遅れてでも返事が来るなら、固まってはいない (ショートカットの知らせは別のスレッドから来るので数えない)
-                self.missed = 0
-            slot = self.waiting.pop(msg.get("id"), None)
+            with self.lock:
+                if proc is self.proc:
+                    # 遅れてでも返事が来るなら、固まってはいない (ショートカットの知らせは別のスレッドから来るので数えない)
+                    self.missed = 0
+                slot = self.waiting.pop(msg.get("id"), None)
             if slot:
                 slot["res"] = msg
                 slot["ev"].set()
-        # 終了した: 待っているものは全部失敗にする
-        self.failed_at = time.monotonic()
+        # 終了した: このプロセス宛に待っていたものだけ失敗にする (再起動後の新しいプロセスの待ちは触らない)
         proc.stdout.close()
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except Exception:
+            pass
         try:
             proc.wait(1)
         except subprocess.TimeoutExpired:
             pass
         log.warning("補助プログラムが終了しました (%s)", proc.returncode)
-        for rid in list(self.waiting):
-            slot = self.waiting.pop(rid, None)
-            if slot:
-                slot["ev"].set()
+        with self.lock:
+            if proc is self.proc:
+                self.failed_at = time.monotonic()
+            done = [rid for rid, s in self.waiting.items() if s.get("proc") is proc]
+            slots = [self.waiting.pop(rid) for rid in done]
+        for slot in slots:
+            slot["ev"].set()
 
     @staticmethod
     def _read_err(proc):
@@ -224,10 +238,13 @@ class MacAudio:
         self.h.on_restart.append(self._resend)
 
     def _resend(self):
-        if self.volumes:
-            self.h.request("set_gains", gains={n: gain(v) for n, v in self.volumes.items()})
-        if self.others:
-            self.h.request("set_others", gain=gain(self.others[0]), exclude=self.others[1])
+        # 別スレッドから呼ばれるので、今の辞書の写しを取ってから送る
+        volumes = dict(self.volumes)
+        others = self.others
+        if volumes:
+            self.h.request("set_gains", gains={n: gain(v) for n, v in volumes.items()})
+        if others:
+            self.h.request("set_others", gain=gain(others[0]), exclude=list(others[1]))
         self._meter_sent = None
 
     def _remember(self, key, getter):
@@ -659,6 +676,10 @@ def use_physical_pixels():
 def pid_alive(pid):
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        # Windows で os.kill(pid, 0) は CTRL_C_EVENT になるため、テスト実行時用に psutil を使う
+        import psutil
+        return psutil.pid_exists(pid)
     try:
         os.kill(pid, 0)
         return True

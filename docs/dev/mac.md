@@ -37,7 +37,7 @@ macOS 14.2 以降・Apple シリコンの Mac で動きます（アプリごと�
 
 ### アプリごとの音量
 
-- `CATapDescription(stereoMixdownOfProcesses:)` ＋ `muteBehavior = .mutedWhenTapped` の Tap と、出力デバイスを入れた非公開の集約デバイスを作ります。IOProc で Tap の入力（**最後の 2ch** を Tap とみなす）に倍率をかけ、出力の ch0/1 に書きます
+- `CATapDescription(stereoMixdownOfProcesses:)` ＋ `muteBehavior = .mutedWhenTapped` の Tap と、出力デバイスを入れた非公開の集約デバイスを作ります。IOProc で Tap の入力（**最後の 2ch** を Tap とみなす）に倍率をかけ、出力の ch0/1 に書きます。IOProc スレッドとの倍率・ピーク値の受け渡しはロックフリーな `AtomicFloat` を使います
 - 倍率が 1 のアプリは Tap を作りません（何もしない）
 - `Engine.reconcile()` が、プロセスの一覧と既定の出力デバイスの変化（リスナー＋2 秒ごと）に合わせて Tap を作り直します。倍率が 1 でないアプリも「そのほか」も測るものもなく、Tap もなければ、プロセスの一覧は取りません（`needsTaps`）
 - 子プロセス（Chrome Helper など）は `responsibility_get_pid_responsible_for_pid`（dlsym）と、実行ファイルのパスの一番外側の `.app` で親アプリにまとめます。Chrome は更新後に `…/code_sign_clone/…/Google Chrome.app.bundle` から動くので、`NSRunningApplication` の bundleURL を先に使います

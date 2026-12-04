@@ -27,12 +27,19 @@ from http import HTTPStatus
 
 import serial
 import websockets
-import yaml
 from websockets.datastructures import Headers
 from websockets.http11 import Response
 
 import leds
 import updater
+from config import (
+    CONFIG_HEADER, DEFAULT_CONFIG, DEFAULT_PROFILE, EXE_RE, GLIDE_RANGE, IS_MAC, LANGUAGES,
+    LED_MODES, MAX_VOLUME_RANGE, NOISE_THRESHOLDS, OBS_RE, PROFILE_NAME_RE, SPECIAL_TARGETS,
+    TAB_RE, UNITY_RANGE, UNITY_SNAP, Config, clamp, mul_to_volume, parse_glide,
+    parse_slider_options, slider_position, slider_volume, valid_target,
+)
+from icons import ICON_GRAY, ICON_RED, ICON_SIZES, app_icon, icon_bytes, save_icon, tray_image
+from winaudio import SESSION_REFRESH_MAX, SESSION_REFRESH_MIN, WindowsAudio
 
 log = logging.getLogger("deej-tab")
 
@@ -41,20 +48,10 @@ VERSION = "1.5.0"
 LINE_RE = re.compile(r"^\d{1,4}(\|\d{1,4})*$")
 # コントローラーの ID の行 (ファームウェア deej-6ch-led 1.3 以降): @ID|名前|版|8 桁の 16 進
 ID_RE = re.compile(r"^@ID\|([\w.-]{1,24})\|([\w.]{1,8})\|([0-9A-F]{8})$")
-NOISE_THRESHOLDS = {"none": 0.005, "low": 0.015, "default": 0.025, "high": 0.035}   # none は 1% ごと (位置は 1% 刻みなので 0.01 だと誤差で止まる)
-SPECIAL_TARGETS = {"master", "mic", "system", "deej.current", "deej.unmapped", "deej.game"}
-TAB_RE = re.compile(r"^tab\.([1-9]\d*)$")
-# アプリの名前: Windows は exe 名、Mac は .app の名前 (どちらも小文字)
-EXE_RE = re.compile(r"^[\w .\-()+&']+\.(exe|app)$")
-IS_MAC = sys.platform == "darwin"
 CHROME_APPS = ("chrome.exe", "google chrome.app")   # タブの音量を拡張機能で変えるブラウザ (つないできたブラウザがわからない時)
 # 拡張機能を入れられるブラウザ (Chromium 系)。拡張機能をつないできたプロセスの名前がこれなら、そのブラウザのタブを変える
 TAB_BROWSERS = ("chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe",
                 "google chrome.app", "microsoft edge.app", "brave browser.app", "vivaldi.app")
-OBS_RE = re.compile(r"^obs:([^\x00-\x1f|]{1,100})$")
-PROFILE_NAME_RE = re.compile(r"^[^\x00-\x1f]{1,24}$")
-DEFAULT_PROFILE = "標準"
-LED_MODES = ("off", "status", "meter")
 
 PICKUP_TOL = 0.03            # ピックアップ: 今の音量との差がこれ以内になったら効き始める
 WATCH_INTERVAL = 0.5         # 秒。最前面のアプリ (ゲームの追従・プロファイルの自動切り替え) の確認間隔
@@ -65,18 +62,11 @@ LED_PARAMS_RESEND = 5.0      # 秒。光り方の数値を送り直す間隔 (Na
 METER_FLOOR_DB = -48.0       # これより小さい音は LED を光らせない
 TAB_METER_STALE = 0.5        # 秒。拡張機能からの音の大きさがこれより古ければ 0 とみなす
 
-# スライダーごとの音量の上限 (%) と「100% にする位置」(スライダーの何 % の所か)
-MAX_VOLUME_RANGE = (10, 400)
-UNITY_RANGE = (5, 95)
-GLIDE_RANGE = (0.0, 10.0)    # 秒。音量がスライダーについてくるまでの時間 (0 = すぐ)
 GLIDE_INTERVAL = 0.03        # 秒。ゆっくりついてくる時に音量を変える間隔
 GLIDE_DONE = 0.005           # 目標との差がこれ以下になったら目標に合わせて終わる
-UNITY_SNAP = 0.02            # 100% の位置の前後これだけは 100% ちょうどに吸い付かせる
 CAL_MARGIN = 8               # 端の位置を合わせる時、測った端からこれだけ内側を 0% / 100% にする (端で揺れても確実に届くように)
 QUANT_HYST = 5               # 生の値。1% の境目からこれだけ離れるまでは前の位置のまま (境目で揺れて 90%↔91% を行き来しないように)
 
-SESSION_REFRESH_MIN = 5.0    # 秒。これより短い間隔ではセッション一覧を取り直さない
-SESSION_REFRESH_MAX = 45.0   # 秒。これより古い一覧はスライダー操作時に取り直す
 CONFIG_POLL = 2.0            # 秒。config.yaml の更新確認間隔
 SERIAL_STALE = 5.0           # 秒。これだけ何も届かなければ繋ぎ直す (スリープ復帰後の固まり対策)
 SERIAL_WAIT_RANGE = (0.002, 0.05)   # 秒。行の途中までしか届いていない時、残りが届くころまで待つ時間の下限・上限
@@ -121,7 +111,6 @@ UPDATE_FIRST_DELAY = 60.0       # 秒。起動してから新しい版を確か�
 UPDATE_INTERVAL = 24 * 3600.0   # 秒。新しい版を確かめる間隔
 DEFAULT_WINDOW = (1045, 1010)   # 論理ピクセル (150% なら実際は 1.5 倍)。window.json がない時だけ使う
 
-LANGUAGES = ("auto", "ja", "en")
 # タスクトレイなど Python 側で出す文言の英語 (設定画面の英語は ui.html の I18N_EN)
 TEXT_EN = {
     "設定を開く": "Open settings",
@@ -172,605 +161,9 @@ def tr(text, lang, **kw):
     return (TEXT_EN.get(text, text) if lang == "en" else text).format(**kw)
 
 
-DEFAULT_CONFIG = """slider_mapping:
-  0: tab.1
-  1: tab.2
-  2: tab.3
-  3: discord.exe
-  4: deej.current
-  5: master
-enabled: true
-invert_sliders: false
-com_port: COM3
-baud_rate: 9600
-noise_reduction: default
-websocket_port: 8765
-"""
-if IS_MAC:
-    # Mac のポート名は差した口ごとに変わるので仮の名前にしておく (見つからなければ USB のポートを探す)
-    DEFAULT_CONFIG = (DEFAULT_CONFIG.replace("discord.exe", "discord.app")
-                      .replace("com_port: COM3", "com_port: /dev/cu.usbserial"))
-
-CONFIG_HEADER = """\
-# deej-tab の設定
-# 設定画面 (タスクトレイのアイコン) から変更すると、このファイルが書き換わります。
-# 手で書き換えても、保存すると自動で読み直します。
-#
-# slider_mapping の割り当て先:
-#   master / mic / system / deej.current / deej.unmapped / xxx.exe / tab.1, tab.2 …
-# enabled: false にすると、スライダーを動かしても音量を変えません (一時停止)
-# invert_sliders: 全スライダーの向きの反転。slider_options の invert があるスライダーはそちらが優先
-#   (足し合わせないので、両方オンでも元に戻ることはありません)
-# slider_options: スライダーごとの設定 (書いていない項目は既定値)
-#   invert: true / false          向きの反転
-#   max_volume: 150               いちばん上まで上げた時の音量 (%)。100 を超える分は Chrome タブ・OBS だけに効く
-#   unity_position: 50            スライダーのどこで 100% になるか (%)。書かなければ比例 (150% なら 67%)
-#   glide: 1.0                    音量がスライダーについてくるまでの時間 (秒)。書かなければ下の glide
-# device_id: つないだコントローラーの ID (ファームウェアが送る)。com_port が見つからない時、
-#   USB のポートを順に開いて同じ ID のコントローラーを探し、com_port を書き換える (別の USB の口に差した時)
-# slider_calibration: スライダーの端の位置 (設定画面の「端の位置を合わせる」で測る)。
-#   0: [12, 1008]  生の値 12 以下を 0%、1008 以上を 100% にする。書いていないスライダーは 0〜1023。
-#   プロファイルを切り替えても変わらない。Nano にも送り、LED も同じ範囲で動く
-# glide: 0.3  音量がスライダーについてくるまでの時間 (秒、全スライダー)。0 ならすぐ (目標の 95% まで近づく時間)
-# restore_on_pause: 一時停止・終了した時に、Windows (全体の音量以外) と OBS の音量を deej-tab が変える前に戻す
-# pickup: プロファイルを切り替えた時、スライダーが今の音量の位置を通るまで効かせない (音量が飛ばない)
-# update_check: 起動した時と 1 日 1 回、GitHub に新しい版があるか問い合わせる (false で問い合わせない)
-# hotkeys.pause: 一時停止のショートカット (例: ctrl+alt+p)
-# language: 画面の言語 auto (Windows の表示言語に合わせる) / ja / en
-# led_mode: off / status (状態を表示) / meter (音に合わせて光る)。ファームウェア deej-6ch-led が必要
-# led_params: LED の光り方の数値 (設定画面の「LED の光り方」で変える。既定から変えたものだけ書く)
-# led_presets: 光り方ごとに覚えた明るさなど (切り替えると、その光り方で前に使っていた数値に戻す)
-# obs: OBS 連携 (obs-websocket)。割り当て先は obs:ソース名
-# profiles: 割り当て一式 (slider_mapping・slider_options) を名前を付けて保存したもの。
-#   active_profile が今のプロファイル (上の slider_mapping がその中身)。
-#   auto_apps: そのアプリが前に来たら自動で切り替える / hotkey: 切り替えのショートカット
-
-"""
-
-
-def slider_position(v, max_volume=1.0, unity=None):
-    """slider_volume の逆: 音量 v になるスライダーの位置 (ピックアップの目印用)"""
-    if max_volume <= 1.0:
-        return clamp(v / max_volume, 0.0, 1.0)
-    u = unity if unity is not None else 1.0 / max_volume
-    if v <= 1.0:
-        return clamp(v * u, 0.0, 1.0)
-    return clamp(u + (v - 1.0) / (max_volume - 1.0) * (1.0 - u), 0.0, 1.0)
-
-
-def mul_to_volume(mul):
-    """OBS・タブのゲイン → スライダーの音量 (volume_to_mul の逆)"""
-    return mul ** 0.5 if mul <= 1 else mul
-
-
-def clamp(v, lo, hi):
-    return max(lo, min(hi, v))
-
-
 def led_now():
     """LED の分身で使う時刻 (ms)"""
     return int(time.monotonic() * 1000)
-
-
-def slider_volume(p, max_volume=1.0, unity=None):
-    """スライダーの位置 p (0〜1) → 音量 (0〜max_volume。1.0 = 100%)。
-
-    max_volume が 1 以下なら比例。1 を超える時は unity (位置) で 100% になるように2本の直線でつなぐ:
-    下半分は 0〜100%、上半分は 100%〜max_volume。unity が None なら比例と同じ位置 (1 / max_volume)。
-    100% の前後 UNITY_SNAP は 100% ちょうどにする (ちょうど 100% に合わせやすいように)"""
-    if max_volume <= 1.0:
-        return round(p * max_volume, 2)
-    u = unity if unity is not None else 1.0 / max_volume
-    if abs(p - u) <= UNITY_SNAP:
-        return 1.0
-    if p < u:
-        return round(p / u, 2)
-    return round(1.0 + (p - u) / (1.0 - u) * (max_volume - 1.0), 2)
-
-
-class Config:
-    def __init__(self, path):
-        self.path = path
-        self.mtime = None
-        self.mapping = {}          # {slider_idx: [target, ...]} (小文字)
-        self.enabled = True
-        self.invert = False        # 全体の反転 (スライダーごとの指定がないスライダーに使う)
-        self.sliders = {}          # {slider_idx: {"invert": bool, "max_volume": %, "unity_position": %}} (書いてある項目だけ)
-        self.com_port = "COM4"
-        self.baud_rate = 9600
-        self.noise = "default"
-        self.ws_port = 8765
-        self.restore_on_pause = True
-        self.pickup = True
-        self.update_check = True   # 新しい版を自動で確かめる
-        self.glide_default = 0.0
-        self.calibration = {}      # {slider_idx: (下端, 上端)} 生の値 (合わせたスライダーだけ)
-        self.device_id = ""        # 最後につないだコントローラーの ID (8 桁の 16 進。分からなければ "")
-        self.hotkeys = {"pause": ""}
-        self.led_mode = "status"
-        self.language = "auto"     # 画面の言語 (auto / ja / en)
-        self.led_params = {}       # 光り方の数値のうち、既定から変えたもの (leds.PARAMS の名前)
-        self.led_presets = {}      # 光り方ごとに覚えた数値 {"IDLE_STYLE": {"5": {"DIM": 20, …}}}
-        self.obs = {"enabled": False, "host": "127.0.0.1", "port": 4455, "password": ""}
-        self.active_profile = DEFAULT_PROFILE
-        self.profiles = {}         # {名前: {"auto_apps": [...], "hotkey": "..."}} (割り当ての中身はファイルにだけ持つ)
-        self._tab_slots = []
-        self._mapped_names = frozenset()
-
-    def load(self):
-        raw = self._read()
-        mapping = {}
-        for k, v in (raw.get("slider_mapping") or {}).items():
-            targets = v if isinstance(v, list) else [v]
-            mapping[int(k)] = [str(t).strip().lower() for t in targets if t is not None]
-        self.mapping = mapping
-        self.enabled = bool(raw.get("enabled", True))
-        self.invert = bool(raw.get("invert_sliders", False))
-        self.sliders = parse_slider_options(raw.get("slider_options"))
-        self.com_port = str(raw.get("com_port", "COM4"))
-        self.baud_rate = int(raw.get("baud_rate", 9600))
-        noise = str(raw.get("noise_reduction", "default")).lower()
-        self.noise = noise if noise in NOISE_THRESHOLDS else "default"
-        self.ws_port = int(raw.get("websocket_port", 8765))
-        self.restore_on_pause = bool(raw.get("restore_on_pause", True))
-        self.pickup = bool(raw.get("pickup", True))
-        self.update_check = bool(raw.get("update_check", True))
-        lang = str(raw.get("language", "auto")).lower()
-        self.language = lang if lang in LANGUAGES else "auto"
-        self.glide_default = parse_glide(raw.get("glide", 0.0))
-        dev = str(raw.get("device_id") or "").upper()
-        self.device_id = dev if re.fullmatch(r"[0-9A-F]{8}", dev) else ""
-        cal = raw.get("slider_calibration")
-        self.calibration = leds.normalize_calibration(cal if isinstance(cal, dict) else {})
-        hk = raw.get("hotkeys") if isinstance(raw.get("hotkeys"), dict) else {}
-        self.hotkeys = {"pause": str(hk.get("pause") or "")}
-        led = str(raw.get("led_mode", "status")).lower()
-        self.led_mode = led if led in LED_MODES else "status"
-        lp = raw.get("led_params")
-        self.led_params = leds.normalize_params(lp if isinstance(lp, dict) else {})
-        pr = raw.get("led_presets")
-        self.led_presets = leds.normalize_presets(pr if isinstance(pr, dict) else {})
-        obs = raw.get("obs") if isinstance(raw.get("obs"), dict) else {}
-        self.obs = {"enabled": bool(obs.get("enabled", False)), "host": str(obs.get("host") or "127.0.0.1"),
-                    "port": int(obs.get("port") or 4455), "password": str(obs.get("password") or "")}
-        self.active_profile = str(raw.get("active_profile") or DEFAULT_PROFILE)
-        profiles = {}
-        for name, p in (raw.get("profiles") or {}).items():
-            if not isinstance(p, dict):
-                continue
-            profiles[str(name)] = {
-                "auto_apps": [str(a).lower() for a in (p.get("auto_apps") or []) if EXE_RE.match(str(a).lower())],
-                "hotkey": str(p.get("hotkey") or ""),
-            }
-        profiles.setdefault(self.active_profile, {"auto_apps": [], "hotkey": ""})
-        self.profiles = profiles
-        self.mtime = os.path.getmtime(self.path)
-        # スライダーを動かすたびに使うので、読み込んだ時に作っておく
-        slots, names = set(), set()
-        for targets in mapping.values():
-            for t in targets:
-                m = TAB_RE.match(t)
-                if m:
-                    slots.add(int(m.group(1)))
-                elif t not in SPECIAL_TARGETS and not OBS_RE.match(t):
-                    names.add(t)
-        self._tab_slots = sorted(slots)
-        self._mapped_names = frozenset(names)
-
-    def _read(self):
-        with open(self.path, encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
-
-    def _write(self, raw):
-        """書き込んで読み直す。今のプロファイルの中身 (slider_mapping・slider_options) は profiles にも写す。
-        プロファイルを 1 つしか使っていなければ profiles は書かない (deej と同じ形のまま)"""
-        profiles, active = self._profiles_raw(raw)
-        extra = any(p.get("auto_apps") or p.get("hotkey") for p in profiles.values())
-        if len(profiles) > 1 or extra or active != DEFAULT_PROFILE:
-            raw["profiles"] = profiles
-            raw["active_profile"] = active
-        else:
-            raw.pop("profiles", None)
-            raw.pop("active_profile", None)
-        body = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False, default_flow_style=False)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(CONFIG_HEADER + body)
-        os.replace(tmp, self.path)
-        self.load()
-
-    def save(self, mapping=None, sliders=None, **options):
-        """config.yaml を書き換えて読み直す。知らないキーはそのまま残す (コメントは消える)"""
-        raw = self._read()
-        if mapping is not None:
-            raw["slider_mapping"] = {
-                int(k): (v[0] if len(v) == 1 else list(v))
-                for k, v in sorted(mapping.items()) if v
-            }
-        raw.update(options)
-        if "slider_calibration" in options:
-            cal = leds.normalize_calibration(options["slider_calibration"])
-            raw["slider_calibration"] = {i: list(v) for i, v in sorted(cal.items())}
-        for key in ("led_params", "led_presets", "slider_calibration"):
-            if key in options and not options[key]:
-                raw.pop(key, None)   # 全部既定・何も覚えていなければ書かない
-        if sliders is not None:
-            opts = {int(k): dict(v) for k, v in sorted(sliders.items()) if v}
-            if opts:
-                raw["slider_options"] = opts
-            else:
-                raw.pop("slider_options", None)
-        self._write(raw)
-
-    # ---------- プロファイル ----------
-
-    @staticmethod
-    def _profiles_raw(raw):
-        """ファイルの profiles に、今のプロファイルの中身 (上の slider_mapping など) を写したもの"""
-        profiles = {str(k): dict(v) for k, v in (raw.get("profiles") or {}).items() if isinstance(v, dict)}
-        active = str(raw.get("active_profile") or DEFAULT_PROFILE)
-        cur = profiles.setdefault(active, {})
-        cur["slider_mapping"] = raw.get("slider_mapping") or {}
-        if raw.get("slider_options"):
-            cur["slider_options"] = raw["slider_options"]
-        else:
-            cur.pop("slider_options", None)
-        return profiles, active
-
-    def switch_profile(self, name):
-        """切り替えたら True (もうそのプロファイルなら False)"""
-        raw = self._read()
-        profiles, active = self._profiles_raw(raw)
-        if name not in profiles:
-            raise ValueError(f"プロファイルがありません: {name}")
-        if name == active:
-            return False
-        p = profiles[name]
-        raw["slider_mapping"] = p.get("slider_mapping") or {}
-        if p.get("slider_options"):
-            raw["slider_options"] = p["slider_options"]
-        else:
-            raw.pop("slider_options", None)
-        raw["profiles"] = profiles
-        raw["active_profile"] = name
-        self._write(raw)
-        return True
-
-    @staticmethod
-    def _check_name(name):
-        if not isinstance(name, str) or not PROFILE_NAME_RE.match(name) or name != name.strip():
-            raise ValueError("プロファイルの名前は 1〜24 文字で付けてください (前後の空白なし)")
-
-    def add_profile(self, name, copy=True):
-        self._check_name(name)
-        raw = self._read()
-        profiles, active = self._profiles_raw(raw)
-        if name in profiles:
-            raise ValueError(f"同じ名前のプロファイルがあります: {name}")
-        new = {"slider_mapping": {}}
-        if copy:
-            src = profiles[active]
-            new["slider_mapping"] = dict(src.get("slider_mapping") or {})
-            if src.get("slider_options"):
-                new["slider_options"] = dict(src["slider_options"])
-        profiles[name] = new
-        raw["profiles"] = profiles
-        raw["active_profile"] = active
-        self._write(raw)
-
-    def rename_profile(self, name, new):
-        self._check_name(new)
-        raw = self._read()
-        profiles, active = self._profiles_raw(raw)
-        if name not in profiles:
-            raise ValueError(f"プロファイルがありません: {name}")
-        if new in profiles and new != name:
-            raise ValueError(f"同じ名前のプロファイルがあります: {new}")
-        raw["profiles"] = {(new if k == name else k): v for k, v in profiles.items()}
-        raw["active_profile"] = new if active == name else active
-        self._write(raw)
-
-    def delete_profile(self, name):
-        raw = self._read()
-        profiles, active = self._profiles_raw(raw)
-        if name not in profiles:
-            raise ValueError(f"プロファイルがありません: {name}")
-        if name == active:
-            raise ValueError("使用中のプロファイルは消せません。先に別のプロファイルに切り替えてください")
-        del profiles[name]
-        raw["profiles"] = profiles
-        raw["active_profile"] = active
-        self._write(raw)
-
-    def update_profile(self, name, auto_apps=None, hotkey=None):
-        raw = self._read()
-        profiles, active = self._profiles_raw(raw)
-        if name not in profiles:
-            raise ValueError(f"プロファイルがありません: {name}")
-        p = profiles[name]
-        if auto_apps is not None:
-            apps = []
-            for a in auto_apps:
-                a = str(a).strip().lower()
-                if not EXE_RE.match(a):
-                    raise ValueError(f"アプリの exe 名（例: valorant.exe）を入れてください: {a}" if not IS_MAC
-                                     else f"アプリの名前（例: discord.app）を入れてください: {a}")
-                if a not in apps:
-                    apps.append(a)
-            # 同じアプリは 1 つのプロファイルにだけ (どれに切り替えるか迷わないように)
-            for k, other in profiles.items():
-                if k != name and other.get("auto_apps"):
-                    other["auto_apps"] = [x for x in other["auto_apps"] if x not in apps]
-                    if not other["auto_apps"]:
-                        other.pop("auto_apps")
-            if apps:
-                p["auto_apps"] = apps
-            else:
-                p.pop("auto_apps", None)
-        if hotkey is not None:
-            if hotkey:
-                p["hotkey"] = hotkey
-            else:
-                p.pop("hotkey", None)
-        raw["profiles"] = profiles
-        raw["active_profile"] = active
-        self._write(raw)
-
-    def auto_profile_for(self, exe):
-        for name, p in self.profiles.items():
-            if exe in p["auto_apps"]:
-                return name
-        return None
-
-    def changed_on_disk(self):
-        try:
-            return os.path.getmtime(self.path) != self.mtime
-        except OSError:
-            return False
-
-    def tab_slots(self):
-        return self._tab_slots
-
-    def mapped_process_names(self):
-        return self._mapped_names
-
-    # ---------- スライダーごとの設定 ----------
-
-    def glide(self, idx):
-        """音量がついてくるまでの時間 (秒)。スライダーごとの指定があればそれ"""
-        return self.sliders.get(idx, {}).get("glide", self.glide_default)
-
-    def inverted(self, idx):
-        """実際に反転するか。スライダーごとの指定があればそれだけを使う (全体の反転と重ねない)"""
-        return self.sliders.get(idx, {}).get("invert", self.invert)
-
-    def max_volume(self, idx):
-        return self.sliders.get(idx, {}).get("max_volume", 100) / 100.0
-
-    def unity(self, idx):
-        u = self.sliders.get(idx, {}).get("unity_position")
-        return None if u is None else u / 100.0
-
-    def calibrated(self, idx, n):
-        """生の値 n (0〜1023) → スライダーの位置 (0〜1)。端の位置を合わせていればその範囲で"""
-        lo, hi = self.calibration.get(idx, leds.CAL_DEFAULT)
-        return clamp((n - lo) / (hi - lo), 0.0, 1.0)
-
-    def volume(self, idx, p):
-        return slider_volume(p, self.max_volume(idx), self.unity(idx))
-
-    def position(self, idx, v):
-        return slider_position(v, self.max_volume(idx), self.unity(idx))
-
-
-def parse_slider_options(raw):
-    """config.yaml の slider_options を読む。おかしな値は捨てる / 範囲に収める"""
-    result = {}
-    if not isinstance(raw, dict):
-        return result
-    for k, v in raw.items():
-        try:
-            idx = int(k)
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(v, dict):
-            continue
-        o = {}
-        if isinstance(v.get("invert"), bool):
-            o["invert"] = v["invert"]
-        if isinstance(v.get("max_volume"), (int, float)) and not isinstance(v.get("max_volume"), bool):
-            o["max_volume"] = int(clamp(round(v["max_volume"]), *MAX_VOLUME_RANGE))
-        if isinstance(v.get("unity_position"), (int, float)) and not isinstance(v.get("unity_position"), bool):
-            o["unity_position"] = int(clamp(round(v["unity_position"]), *UNITY_RANGE))
-        if isinstance(v.get("glide"), (int, float)) and not isinstance(v.get("glide"), bool):
-            o["glide"] = parse_glide(v["glide"])
-        if o:
-            result[idx] = o
-    return result
-
-
-def parse_glide(v):
-    try:
-        return round(clamp(float(v), *GLIDE_RANGE), 2)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def valid_target(t):
-    return t in SPECIAL_TARGETS or bool(TAB_RE.match(t)) or bool(EXE_RE.match(t)) or bool(OBS_RE.match(t))
-
-
-# ---------------------------------------------------------------- 音量操作 (Windows)
-
-class WindowsAudio:
-    """Windows の音量 (pycaw)。COM を使うので、作ったスレッド (シリアルのスレッド) からだけ呼ぶ"""
-
-    def __init__(self):
-        import comtypes
-        from pycaw.pycaw import AudioUtilities
-        comtypes.CoInitialize()
-        self.AudioUtilities = AudioUtilities
-        self.sessions = []
-        self.last_refresh = 0.0
-        self.original = {}      # deej-tab が最初に変える前の音量 {("master",) / ("mic",) / ("app", 名前): 値}
-        self._meters = {}       # セッション・デバイスごとの音の大きさを読むインターフェース
-
-    def _endpoint(self, device):
-        # pycaw のバージョン差を吸収
-        if hasattr(device, "EndpointVolume"):
-            return device.EndpointVolume
-        from ctypes import POINTER, cast
-        from comtypes import CLSCTX_ALL
-        from pycaw.pycaw import IAudioEndpointVolume
-        iface = device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-        return cast(iface, POINTER(IAudioEndpointVolume))
-
-    def refresh(self, force=False):
-        now = time.monotonic()
-        if not force and now - self.last_refresh < SESSION_REFRESH_MIN:
-            return
-        self.sessions = self.AudioUtilities.GetAllSessions()
-        self.last_refresh = now
-        self._meters = {k: v for k, v in self._meters.items() if not isinstance(k, int)}
-
-    def _session_name(self, s):
-        try:
-            if s.Process is None:
-                return "system" if getattr(s, "ProcessId", 0) == 0 else None
-            return s.Process.name().lower()
-        except Exception:
-            return None
-
-    def _remember(self, key, getter):
-        if key not in self.original:
-            try:
-                self.original[key] = float(getter())
-            except Exception:
-                pass
-
-    def set_master(self, v):
-        ep = self._endpoint(self.AudioUtilities.GetSpeakers())
-        self._remember(("master",), ep.GetMasterVolumeLevelScalar)
-        ep.SetMasterVolumeLevelScalar(v, None)
-
-    def set_mic(self, v):
-        ep = self._endpoint(self.AudioUtilities.GetMicrophone())
-        self._remember(("mic",), ep.GetMasterVolumeLevelScalar)
-        ep.SetMasterVolumeLevelScalar(v, None)
-
-    def get_master(self):
-        return float(self._endpoint(self.AudioUtilities.GetSpeakers()).GetMasterVolumeLevelScalar())
-
-    def get_mic(self):
-        return float(self._endpoint(self.AudioUtilities.GetMicrophone()).GetMasterVolumeLevelScalar())
-
-    def _matching(self, names=None, mapped_names=None):
-        """names に入っている (mapped_names を渡したら、そこに入っていない) セッションと名前"""
-        if time.monotonic() - self.last_refresh > SESSION_REFRESH_MAX:
-            self.refresh(force=True)
-        else:
-            self.refresh()
-        for s in self.sessions:
-            name = self._session_name(s)
-            if name is None:
-                continue
-            if mapped_names is not None:
-                if name == "system" or name in mapped_names:
-                    continue
-            elif name not in names:
-                continue
-            yield s, name
-
-    def set_processes(self, names, v, mapped_names=None):
-        """names: 対象プロセス名の集合。'system' を含めるとシステム音。
-        mapped_names が与えられた場合は「そこに含まれない全セッション」(deej.unmapped)"""
-        for attempt in range(2):
-            try:
-                for s, name in self._matching(names, mapped_names):
-                    vol = s.SimpleAudioVolume
-                    self._remember(("app", name), vol.GetMasterVolume)
-                    vol.SetMasterVolume(v, None)
-                return
-            except Exception:
-                # セッションが消えていた等。一覧を取り直して1回だけ再試行
-                self.refresh(force=True)
-
-    def get_process(self, name):
-        """そのアプリの今の音量 (セッションがなければ None)"""
-        for s, _ in self._matching({name}):
-            try:
-                return float(s.SimpleAudioVolume.GetMasterVolume())
-            except Exception:
-                return None
-        return None
-
-    def has_session(self, name):
-        return any(True for _ in self._matching({name}))
-
-    def restore(self):
-        """覚えておいた「deej-tab が変える前」の音量に戻して、覚えたものは消す。
-        全体の音量は今のまま (一時停止・終了した瞬間に急に大音量にならないように)"""
-        original, self.original = self.original, {}
-        original.pop(("master",), None)
-        for key, v in original.items():
-            try:
-                if key == ("mic",):
-                    self._endpoint(self.AudioUtilities.GetMicrophone()).SetMasterVolumeLevelScalar(v, None)
-                else:
-                    for s, _ in self._matching({key[1]}):
-                        s.SimpleAudioVolume.SetMasterVolume(v, None)
-            except Exception as e:
-                log.warning("音量を元に戻せません (%s): %s", key, e)
-        if original:
-            log.info("音量を元に戻しました (%d か所)", len(original))
-
-    # ---------- 音の大きさ (LED を音に合わせる時) ----------
-
-    def _device_meter(self, key, device):
-        if key not in self._meters:
-            from comtypes import CLSCTX_ALL
-            from ctypes import POINTER, cast
-            from pycaw.pycaw import IAudioMeterInformation
-            dev = getattr(device, "_dev", device)
-            iface = dev.Activate(IAudioMeterInformation._iid_, CLSCTX_ALL, None)
-            self._meters[key] = cast(iface, POINTER(IAudioMeterInformation))
-        return self._meters[key]
-
-    def peak_master(self):
-        try:
-            return float(self._device_meter("master", self.AudioUtilities.GetSpeakers()).GetPeakValue())
-        except Exception:
-            return 0.0
-
-    def peak_mic(self):
-        try:
-            return float(self._device_meter("mic", self.AudioUtilities.GetMicrophone()).GetPeakValue())
-        except Exception:
-            return 0.0
-
-    def peak(self, names=None, mapped_names=None):
-        from pycaw.pycaw import IAudioMeterInformation
-        best = 0.0
-        try:
-            for s, _ in self._matching(names, mapped_names):
-                key = id(s)
-                if key not in self._meters:
-                    self._meters[key] = s._ctl.QueryInterface(IAudioMeterInformation)
-                best = max(best, float(self._meters[key].GetPeakValue()))
-        except Exception:
-            pass
-        return best
-
-    def foreground_process_name(self):
-        user32 = ctypes.windll.user32
-        hwnd = user32.GetForegroundWindow()
-        pid = ctypes.c_ulong()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        import psutil
-        try:
-            return psutil.Process(pid.value).name().lower()
-        except Exception:
-            return None
 
 
 def bundled_firmware():
@@ -1042,6 +435,13 @@ class DeejTab:
         self.pickup = {}             # ピックアップ待ちのスライダー {idx: 今の音量}
         self.pickup_side = {}        # {idx: スライダーが今の音量より上 (1) か下 (-1) か}
         self.pickup_request = False  # True なら次の受信でピックアップの基準を取る (プロファイルを切り替えた時)
+        # ほかのスレッド (設定画面・トレイ・ホットキー) から gliding / pickup / applied を直接空にせず、
+        # フラグで頼んでシリアルのスレッド側で消す (スレッドどうしのぶつかりを防ぐ)
+        self._state_lock = threading.Lock()
+        self._clear_gliding = False
+        self._clear_pickup = False
+        self._clear_applied = False
+        self._clear_indices = set()
         self.restore_request = threading.Event()   # 音量を元に戻す (シリアルのスレッドで行う)
         self.leds = ""               # 最後に送った LED の状態 (設定画面にも出す)
         self.led_params = dict(leds.PARAMS, **config.led_params)   # 今の光り方の数値 (Nano に送るもの)
@@ -1207,14 +607,14 @@ class DeejTab:
                         port.write(b"@I\n")
                     except Exception:
                         pass
+                self._flush_state_resets()
                 self.glide_tick(audio)
                 if not self._led_state["broken"]:
                     try:
                         self.update_leds(port, audio)
                     except Exception as e:
-                        # 相手が受け取らない (古い仮スライダーなど) と書き込みが詰まるので、この接続では送らない
-                        self._led_state["broken"] = True
-                        log.warning("LED の指示を送れないので、この接続では送りません: %s", e)
+                        # オーディオ取得の一時エラーなど。シリアル書き込み不能にはせず、次回やり直す
+                        log.warning("LED の状態の計算に失敗: %s", e)
                 wait = reader.partial_wait() if got else None
                 if wait:
                     # 行の途中までが残っている: 残りが届くころまで待つ (すぐ読み直すと 1 バイトずつになる)
@@ -1292,15 +692,47 @@ class DeejTab:
         except Exception as e:
             log.warning("音量を元に戻せません: %s", e)
 
+    def _request_state_clear(self, gliding=False, pickup=False, applied=False, index=None):
+        """ほかのスレッドからシリアル用状態 (gliding・pickup・applied) のクリアを予約する"""
+        with self._state_lock:
+            if gliding:
+                self._clear_gliding = True
+            if pickup:
+                self._clear_pickup = True
+            if applied:
+                self._clear_applied = True
+            if index is not None:
+                self._clear_indices.add(index)
+
+    def _flush_state_resets(self):
+        """予約された状態クリアをシリアルのスレッドで反映する"""
+        with self._state_lock:
+            cg, cp, ca = self._clear_gliding, self._clear_pickup, self._clear_applied
+            idxs = self._clear_indices
+            self._clear_gliding = self._clear_pickup = self._clear_applied = False
+            self._clear_indices = set()
+        if cg:
+            self.gliding = {}
+        if cp:
+            self.pickup, self.pickup_side = {}, {}
+        if ca:
+            self.applied = {}
+        for idx in idxs:
+            self.pickup.pop(idx, None)
+            self.pickup_side.pop(idx, None)
+            self.applied.pop(idx, None)
+            self.gliding.pop(idx, None)
+
     def handle_line(self, line, audio):
+        self._flush_state_resets()
         if not LINE_RE.match(line):
             return
         parts = [int(x) for x in line.split("|")]
-        if parts[0] > 1023:
+        # どのスライダーでも 1023 を超える値はシリアルの化けなので行ごと捨てる (最大音量への張り付きを防ぐ)
+        if any(n > 1023 for n in parts):
             return
         with self.led_lock:
             self.led_sim.set_raw(parts[:leds.LED_COUNT], led_now())
-        parts = [min(n, 1023) for n in parts]
         prev = self.raw_values
         if prev and len(parts) != len(prev):
             # 本数が変わった: 途中で切れた行のことがあるので、同じ本数が 2 行続くまで使わない
@@ -1405,6 +837,7 @@ class DeejTab:
 
     def glide_tick(self, audio):
         """目標に向かって少しずつ音量を変える (最初は速く、近づくほどゆっくり)"""
+        self._flush_state_resets()
         if not self.gliding or not self.config.enabled:
             return
         now = time.monotonic()
@@ -1614,17 +1047,20 @@ class DeejTab:
             lines = leds.params_lines(self.led_params)
             if lines != st["params_sent"] or now - st["params_at"] >= LED_PARAMS_RESEND:
                 for line in lines:
-                    self._led_write(port, line)
+                    if not self._led_write(port, line):
+                        return
                 st["params_sent"], st["params_at"] = lines, now
             # 端の位置も同じように送る (Nano は EEPROM に保存し、LED の判断に使う)
             cal_lines = leds.calibration_lines(c.calibration)
             if cal_lines != st["cal_sent"] or now - st["cal_at"] >= LED_PARAMS_RESEND:
                 for line in cal_lines:
-                    self._led_write(port, line)
+                    if not self._led_write(port, line):
+                        return
                 st["cal_sent"], st["cal_at"] = cal_lines, now
             if self.led_boot:
                 self.led_boot = False
-                self._led_write(port, leds.BOOT_LINE)
+                if not self._led_write(port, leds.BOOT_LINE):
+                    return
         if c.led_mode == "off":
             self.leds = ""
             st["next"] = max(st["next"], now + LED_INTERVAL)
@@ -1635,7 +1071,8 @@ class DeejTab:
             line = leds.status_line(not c.enabled, modes)
             self.leds = ("Z" * leds.LED_COUNT) if not c.enabled else "".join(modes)
             if line != st["sent"] or now - st["at"] >= LED_HEARTBEAT:
-                self._led_write(port, line)
+                if not self._led_write(port, line):
+                    return
                 st["sent"], st["at"] = line, now
         if meter_on and now >= st["meter_next"]:
             st["meter_next"] = now + METER_INTERVAL
@@ -1648,10 +1085,17 @@ class DeejTab:
                 "params_sent": None, "params_at": 0.0, "cal_sent": None, "cal_at": 0.0}
 
     def _led_write(self, port, line):
-        """Nano に LED の行を送り、分身にも同じ行を渡す"""
-        port.write(line.encode("ascii"))
+        """Nano に LED の行を送り、分身にも同じ行を渡す。書き込みに失敗したら False"""
+        try:
+            port.write(line.encode("ascii"))
+        except (serial.SerialException, OSError) as e:
+            # 相手が受け取らない (古い仮スライダーなど) と書き込みが詰まるので、この接続では送らない
+            self._led_state["broken"] = True
+            log.warning("LED の指示を送れないので、この接続では送りません: %s", e)
+            return False
         with self.led_lock:
             self.led_sim.receive(line, led_now())
+        return True
 
     def set_led_params(self, params, save=True, remember=True):
         """光り方の数値を変える (設定画面から)。save=False は動かしている途中 (Nano と分身にだけ反映)。
@@ -1716,12 +1160,12 @@ class DeejTab:
                 return
             self.config.save(enabled=enabled)
         log.info("スライダー操作: %s", "有効" if enabled else "一時停止")
+        clear_applied = False
         if not enabled and self.config.restore_on_pause:
             self.restore_request.set()
             self.obs.restore()
-            self.applied = {}   # 元に戻したので、再開したらすぐかける
-        self.gliding = {}
-        self.pickup, self.pickup_side = {}, {}
+            clear_applied = True   # 元に戻したので、再開したらすぐかける
+        self._request_state_clear(gliding=True, pickup=True, applied=clear_applied)
         self.reapply = True
         self.after_config_change()
 
@@ -2087,7 +1531,12 @@ class DeejTab:
 
     def ui_levels(self):
         # シリアルのスレッドが待ちを消すことがあるので、写しを取ってから回す (回している途中で消えると落ちる)
-        pickup = {str(i): round(self.config.position(i, ref), 3) for i, ref in dict(self.pickup).items()}
+        with self._state_lock:
+            clear_pickup = self._clear_pickup
+            cleared = set(self._clear_indices)
+        pickup = ({} if clear_pickup else
+                  {str(i): round(self.config.position(i, ref), 3)
+                   for i, ref in dict(self.pickup).items() if i not in cleared})
         with self.led_lock:
             led_levels = list(self.led_sim.advance(led_now()))
         # 表示は揺れの抑えをかけた位置で出す (音量・ピックアップの判定は生の levels のまま)
@@ -2180,9 +1629,7 @@ class DeejTab:
                 mapping[idx] = targets
                 self.config.save(mapping=mapping)
             log.info("割り当てを変更: A%d → %s", idx, ", ".join(targets) or "(なし)")
-            self.pickup.pop(idx, None)
-            self.applied.pop(idx, None)
-            self.gliding.pop(idx, None)
+            self._request_state_clear(index=idx)
             self.reapply = True
             self.after_config_change()
         elif t == "set_slider":
@@ -2191,7 +1638,7 @@ class DeejTab:
             self.set_enabled(bool(msg["value"]))
         elif t == "calib_start":
             self.calib = {"min": list(self.raw_values), "max": list(self.raw_values), "ws": ws}
-            self.gliding = {}
+            self._request_state_clear(gliding=True)
             log.info("スライダーの端の位置を測り始めました (その間は音量を変えません)")
         elif t == "calib_cancel":
             self.end_calibration()
@@ -2266,15 +1713,20 @@ class DeejTab:
         elif t == "set_hotkey":
             spec = sysmod().normalize_hotkey(str(msg.get("value") or ""))
             name = msg.get("name")
-            if name == "pause":
-                with self.config_lock:
-                    self.config.save(hotkeys={**self.config.hotkeys, "pause": spec})
-            elif isinstance(name, str) and name.startswith("profile:"):
-                with self.config_lock:
-                    self.config.update_profile(name[len("profile:"):], hotkey=spec)
-            else:
+            if name != "pause" and not (isinstance(name, str) and name.startswith("profile:")):
                 raise ValueError(f"ショートカットの名前が違います: {name}")
-            self.check_hotkey_conflicts()
+            # 重複チェックは config.yaml に書く前に行う (重複した設定を残さない)
+            with self.config_lock:
+                bindings = self.hotkey_bindings()
+                if spec:
+                    bindings[name] = spec
+                else:
+                    bindings.pop(name, None)
+                self.check_hotkey_conflicts(bindings)
+                if name == "pause":
+                    self.config.save(hotkeys={**self.config.hotkeys, "pause": spec})
+                else:
+                    self.config.update_profile(name[len("profile:"):], hotkey=spec)
             log.info("ショートカット: %s = %s", name, spec or "(なし)")
             self.after_config_change()
         elif t == "set_obs":
@@ -2338,9 +1790,11 @@ class DeejTab:
         else:
             raise ValueError(f"不明な操作です: {t}")
 
-    def check_hotkey_conflicts(self):
+    def check_hotkey_conflicts(self, bindings=None):
         seen = {}
-        for name, spec in self.hotkey_bindings().items():
+        for name, spec in (self.hotkey_bindings() if bindings is None else bindings).items():
+            if not spec:
+                continue
             if spec in seen:
                 raise ValueError(f"同じショートカット ({spec}) が 2 か所に設定されています")
             seen[spec] = name
@@ -2421,6 +1875,11 @@ class DeejTab:
         if ws.request.path == "/ui":
             await self.ui_handler(ws)
             return
+        # ブラウザからの接続は拡張機能 (chrome-extension://) だけ許可 (他のサイトからの接続・偽装を防ぐ)
+        origin = ws.request.headers.get("Origin", "")
+        if origin and not origin.startswith("chrome-extension://"):
+            await ws.close(1008, "forbidden origin")
+            return
         self.clients.add(ws)
         browser = await asyncio.to_thread(peer_browser, ws.remote_address, self.config.ws_port)
         self.client_browsers[ws] = browser
@@ -2452,6 +1911,14 @@ class DeejTab:
             self.tab_meter = ({int(k): float(v) for k, v in (msg.get("levels") or {}).items()}, time.monotonic())
 
     async def process_request(self, connection, request):
+        # DNS リバインディング対策: 127.0.0.1 / localhost 以外の Host ヘッダーは拒否する
+        host = request.headers.get("Host", "").lower()
+        port = self.config.ws_port
+        allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed_hosts |= {"127.0.0.1", "localhost"}
+        if host and host not in allowed_hosts:
+            return connection.respond(HTTPStatus.FORBIDDEN, "forbidden host\n")
         # 拡張機能の起動確認用。WebSocket でない GET /health には 200 を返す
         # (未起動時に WebSocket で接続失敗するとエラーが記録されるため、先にここで確認させる)
         if request.path == "/health":
@@ -2642,13 +2109,57 @@ BROWSER_PROCESSES = ("chrome.exe", "msedge.exe")
 SETTINGS_PROCESSES = ("deej-tab.exe", "python.exe", "pythonw.exe") + BROWSER_PROCESSES
 
 
+def _win32_user32():
+    """64bit Windows で HWND / HMONITOR が 32bit に切り詰められないよう型を付けた user32"""
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    u.GetForegroundWindow.restype = wintypes.HWND
+    u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    u.MonitorFromWindow.restype = wintypes.HMONITOR
+    u.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+    u.GetMonitorInfoW.restype = wintypes.BOOL
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.IsWindowVisible.restype = wintypes.BOOL
+    u.IsIconic.argtypes = [wintypes.HWND]
+    u.IsIconic.restype = wintypes.BOOL
+    u.IsZoomed.argtypes = [wintypes.HWND]
+    u.IsZoomed.restype = wintypes.BOOL
+    u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.ShowWindow.restype = wintypes.BOOL
+    u.BringWindowToTop.argtypes = [wintypes.HWND]
+    u.BringWindowToTop.restype = wintypes.BOOL
+    u.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u.SetForegroundWindow.restype = wintypes.BOOL
+    u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u.GetWindowTextW.restype = ctypes.c_int
+    u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u.GetWindowRect.restype = wintypes.BOOL
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    u.SetWindowPos.restype = wintypes.BOOL
+    u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u.PostMessageW.restype = wintypes.BOOL
+    u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u.SendMessageW.restype = ctypes.c_ssize_t
+    u.GetDpiForWindow.argtypes = [wintypes.HWND]
+    u.GetDpiForWindow.restype = wintypes.UINT
+    u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    u.AttachThreadInput.restype = wintypes.BOOL
+    u.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                             ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    u.LoadImageW.restype = wintypes.HANDLE
+    return u
+
+
 def find_settings_window(processes=SETTINGS_PROCESSES):
     """開いている設定画面 (タイトルが "deej-tab" のウィンドウ)。なければ None"""
     if sys.platform != "win32":
         return None
     import psutil
     from ctypes import wintypes
-    user32 = ctypes.windll.user32
+    user32 = _win32_user32()
     found = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -2687,12 +2198,13 @@ def close_settings_window():
         return
     if sys.platform != "win32":
         return
+    user32 = _win32_user32()
     WM_CLOSE = 0x0010
     for _ in range(3):   # 自前のウィンドウと Chrome のアプリウィンドウの両方が開いていることもある
         hwnd = find_settings_window()
         if not hwnd:
             return
-        ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         time.sleep(0.3)
 
 
@@ -2715,7 +2227,7 @@ def bring_to_front(hwnd):
     Windows は操作中でないプロセスの SetForegroundWindow を拒否する (タスクバーが点滅するだけ)。
     exe (onefile) は起動用の親プロセスの子として動くので、exe を押した直後でもこれに当たる。
     前面ウィンドウの入力スレッドに一時的につなぐのと、Alt キーを送るのとで許可を得る"""
-    user32 = ctypes.windll.user32
+    user32 = _win32_user32()
     kernel32 = ctypes.windll.kernel32
     SW_RESTORE, SW_SHOW = 9, 5
     user32.ShowWindow(hwnd, SW_RESTORE if user32.IsIconic(hwnd) else SW_SHOW)
@@ -2747,9 +2259,10 @@ def fit_settings_window(msg, hwnd=None):
     if not hwnd:
         return
     from ctypes import wintypes
-    user32 = ctypes.windll.user32
+    user32 = _win32_user32()
     # 高 DPI のウィンドウを実際のピクセルで扱う (Per-Monitor v2)
     try:
+        user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
         user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         pass
@@ -2945,6 +2458,7 @@ def style_settings_window(hwnd):
     """タイトルバーを画面と同じ暗い色にして、アイコンを付ける"""
     from ctypes import wintypes
     dwm = ctypes.windll.dwmapi
+    dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR = 20, 34, 35, 36
 
     def attr(key, value):
@@ -2959,15 +2473,14 @@ def style_settings_window(hwnd):
         os.makedirs(UI_DATA_DIR, exist_ok=True)
         ico = os.path.join(UI_DATA_DIR, "icon.ico")
         save_icon(ico)
-        user32 = ctypes.windll.user32
-        user32.LoadImageW.restype = ctypes.c_void_p
+        user32 = _win32_user32()
         IMAGE_ICON, LR_LOADFROMFILE, WM_SETICON = 1, 0x10, 0x0080
         for kind, size in ((0, 16), (1, 32)):   # ICON_SMALL / ICON_BIG
             scale = user32.GetDpiForWindow(hwnd) / 96
             px = round(size * scale)
             h = user32.LoadImageW(None, ico, IMAGE_ICON, px, px, LR_LOADFROMFILE)
             if h:
-                user32.SendMessageW(hwnd, WM_SETICON, kind, ctypes.c_void_p(h))
+                user32.SendMessageW(hwnd, WM_SETICON, kind, h)
     except Exception as e:
         log.warning("設定画面のアイコンを付けられません: %s", e)
 
@@ -3079,126 +2592,6 @@ def quit_running(port, timeout=10.0):
             return True
         time.sleep(0.3)
     return False
-
-
-ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
-ICON_RED = (255, 77, 77)       # 実機のスライダー LED の赤 (ui.html の --accent)
-ICON_GRAY = (128, 134, 148)    # デバイス未接続
-
-
-def app_icon(size=256, lit=True):
-    """アプリのアイコン: スライダー3本。つまみより下は LED が光っている。
-    64 マスの座標で描き、8 倍で描いてから縮める。小さいサイズは線を太く・飾りを省く。
-    lit=False はデバイス未接続 (つまみを灰色にして光らせない)"""
-    from PIL import Image, ImageDraw, ImageFilter
-    small = size <= 24
-    detail = size >= 48
-    ss = 8
-    S = size * ss
-    k = S / 64
-    knob = ICON_RED if lit else ICON_GRAY
-
-    def box(x0, y0, x1, y1):
-        return [round(x0 * k), round(y0 * k), round(x1 * k), round(y1 * k)]
-
-    def layer(draw, blur=0):
-        """半透明の図形は別の層に描いて重ねる (ImageDraw は直接描くと透明度が混ざらないため)"""
-        nonlocal img
-        over = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-        draw(ImageDraw.Draw(over))
-        if blur:
-            over = over.filter(ImageFilter.GaussianBlur(blur * k))
-            over.putalpha(Image.composite(over.getchannel("A"), Image.new("L", (S, S), 0), mask))
-        img = Image.alpha_composite(img, over)
-
-    # 背景: 角丸の四角に上から下へのグラデーション
-    pad, radius = (0, 13) if small else (2, 14)
-    top, bottom = (42, 46, 57), (15, 17, 22)
-    grad = Image.new("RGBA", (1, 256))
-    for y in range(256):
-        t = y / 255
-        grad.putpixel((0, y), tuple(round(a + (b - a) * t) for a, b in zip(top, bottom)) + (255,))
-    grad = grad.resize((S, S), Image.BILINEAR)
-    mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(box(pad, pad, 64 - pad, 64 - pad), radius=round(radius * k), fill=255)
-    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    img.paste(grad, (0, 0), mask)
-    if detail:
-        # 縁をうっすら明るくして立体感を出す
-        layer(lambda d: d.rounded_rectangle(box(pad, pad, 64 - pad, 64 - pad), radius=round(radius * k),
-                                            outline=(255, 255, 255, 26), width=round(0.6 * k)))
-
-    if small:
-        xs, tw, kw, kh, y0, y1 = (14, 32, 50), 6, 17, 11, 9, 55
-    else:
-        xs, tw, kw, kh, y0, y1 = (19, 32, 45), 4, 14, 8, 13, 51
-    knobs_y = (38, 22, 31)
-
-    # 溝と、つまみより下の光っている部分
-    def tracks(d):
-        for x, ky in zip(xs, knobs_y):
-            d.rounded_rectangle(box(x - tw / 2, y0, x + tw / 2, y1), radius=round(tw / 2 * k), fill=(7, 8, 11, 255))
-    layer(tracks)
-    if lit:
-        def lit_tracks(d):
-            for x, ky in zip(xs, knobs_y):
-                d.rounded_rectangle(box(x - tw / 2, ky, x + tw / 2, y1), radius=round(tw / 2 * k),
-                                    fill=ICON_RED + (150 if small else 120,))
-        layer(lit_tracks)
-
-    # つまみの光 (ぼかした赤を下に敷く)
-    if lit and detail:
-        def glow(d):
-            for x, ky in zip(xs, knobs_y):
-                d.rounded_rectangle(box(x - kw / 2, ky - kh / 2, x + kw / 2, ky + kh / 2),
-                                    radius=round(3 * k), fill=ICON_RED + (150,))
-        layer(glow, blur=3)
-
-    # つまみ: 本体、上半分のつや、白い指示線 (自作ツマミと同じ)
-    def knobs(d):
-        for x, ky in zip(xs, knobs_y):
-            d.rounded_rectangle(box(x - kw / 2, ky - kh / 2, x + kw / 2, ky + kh / 2),
-                                radius=round((2.5 if small else 3) * k), fill=knob + (255,))
-    layer(knobs)
-    if detail:
-        def shine(d):
-            for x, ky in zip(xs, knobs_y):
-                d.rounded_rectangle(box(x - kw / 2 + 0.8, ky - kh / 2 + 0.6, x + kw / 2 - 0.8, ky - 0.6),
-                                    radius=round(2.2 * k), fill=(255, 255, 255, 34))
-        layer(shine)
-        def mark(d):
-            for x, ky in zip(xs, knobs_y):
-                d.rectangle(box(x - kw / 2 + 2.5, ky - 0.45, x + kw / 2 - 2.5, ky + 0.45), fill=(255, 255, 255, 230))
-        layer(mark)
-
-    return img.resize((size, size), Image.LANCZOS)
-
-
-def save_icon(path):
-    """全サイズ入りの .ico を書く (exe・設定画面のファビコン用)"""
-    imgs = [app_icon(s) for s in ICON_SIZES]
-    imgs[-1].save(path, format="ICO", sizes=[(s, s) for s in ICON_SIZES], append_images=imgs[:-1])
-
-
-_icon_cache = {}
-
-
-def icon_bytes(path):
-    """設定画面に返すアイコン (/favicon.ico は全サイズ入り、/icon.png は 256px)"""
-    if path not in _icon_cache:
-        import io
-        buf = io.BytesIO()
-        if path.endswith(".ico"):
-            imgs = [app_icon(s) for s in (16, 24, 32, 48, 64)]
-            imgs[-1].save(buf, format="ICO", sizes=[im.size for im in imgs], append_images=imgs[:-1])
-        else:
-            app_icon(256).save(buf, format="PNG")
-        _icon_cache[path] = buf.getvalue()
-    return _icon_cache[path]
-
-
-def tray_image(lit=True):
-    return app_icon(64, lit)
 
 
 def tray_title(state, enabled=True, lang="ja"):

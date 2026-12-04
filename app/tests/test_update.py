@@ -114,6 +114,11 @@ class DownloadTest(unittest.TestCase):
         with self.assertRaises(updater.UpdateError):
             updater.download(dict(self.rel, sha256=None), self.dir)
 
+    def test_refuses_path_traversal_name(self):
+        with self.assertRaises(updater.UpdateError):
+            updater.download(dict(self.rel, name="../evil.exe"), self.dir,
+                             opener=lambda req, timeout: FakeResponse(self.data))
+
     def test_not_installed_by_setup_here(self):
         self.assertFalse(updater.installed_by_setup(self.dir))
 

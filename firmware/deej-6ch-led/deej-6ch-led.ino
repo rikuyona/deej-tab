@@ -1,7 +1,7 @@
 // deej-6ch-led: スライダー 5 本 (LED 付き) + ノブ 1 つの deej 互換ファームウェア
 //
 // 送信 (Nano → PC): 公式 deej と同じ "v0|v1|v2|v3|v4|v5\n" (0〜1023)
-//   起動した時と @I を受け取った時だけ "@ID|deej-6ch-led|1.3.3|A1B2C3D4" (このコントローラーの ID。公式 deej は読み飛ばす)。
+//   起動した時と @I を受け取った時だけ "@ID|deej-6ch-led|1.3.4|A1B2C3D4" (このコントローラーの ID。公式 deej は読み飛ばす)。
 //   CH340 には USB のシリアル番号がなく、別の USB の口に差すと COM 番号が変わるので、deej-tab はこの ID で探し直す
 // 受信 (PC → Nano): LED の指示 (deej-tab 1.2 以降。app/leds.py と同じ取り決め)
 //   @L|g|m0|m1|m2|m3|m4   g = 0 普通 / 1 一時停止
@@ -21,7 +21,7 @@
 #include <EEPROM.h>
 
 const char FW_NAME[] = "deej-6ch-led";
-const char FW_VERSION[] = "1.3.3";
+const char FW_VERSION[] = "1.3.4";
 
 const int NUM_SLIDERS = 6;
 const int NUM_LEDS = 5;
@@ -98,6 +98,7 @@ int lastTouchValue[NUM_SLIDERS];
 unsigned long touched[NUM_LEDS];
 unsigned long idleSince = 0;
 unsigned long bootStart = 0;
+bool bootActive = true;
 float shown[NUM_LEDS];              // 実際に出している明るさ (なめらかに変える)
 
 // PC からの指示
@@ -111,6 +112,7 @@ int meterLevel[NUM_LEDS];
 
 char rx[64];
 int rxLen = 0;
+bool rxOverflow = false;            // 1 行が rx に収まらない時、改行まで残りを捨てる
 
 // ---- 光り方の計算 (app/leds.py と同じ。直す時は両方直す) ----
 
@@ -355,6 +357,7 @@ void handleLine(char *line) {
   if (line[0] != '@') return;
   if (line[1] == 'B' && line[2] == 0) {
     bootStart = millis();
+    bootActive = true;
     return;
   }
   if (line[1] == 'I' && line[2] == 0) {
@@ -403,15 +406,19 @@ void readSerial() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
-      if (rxLen > 0) {
+      if (!rxOverflow && rxLen > 0) {
         rx[rxLen] = 0;
         handleLine(rx);
       }
       rxLen = 0;
+      rxOverflow = false;
+    } else if (rxOverflow) {
+      // 溢れた行の残りは改行まで読み捨てる
     } else if (rxLen < (int)sizeof(rx) - 1) {
       rx[rxLen++] = c;
     } else {
-      rxLen = 0;   // 長すぎる行は捨てる
+      rxLen = 0;
+      rxOverflow = true;   // 長すぎる行は改行まで丸ごと捨てる
     }
   }
 }
@@ -444,23 +451,26 @@ void updateSliderValues() {
 }
 
 void sendSliderValues() {
-  String builtString = String("");
-  for (int i = 0; i < NUM_SLIDERS; i++) {
-    builtString += String((int)analogValues[i]);
-    if (i < NUM_SLIDERS - 1) builtString += String("|");
-  }
-  Serial.println(builtString);
+  // ヒープ断片化を避けるため String を使わず固定長バッファで組み立てる (6 本 × 4 桁 + 区切り 5 + NUL = 最大 30 バイト)
+  char buf[36];
+  snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%d",
+           analogValues[0], analogValues[1], analogValues[2],
+           analogValues[3], analogValues[4], analogValues[5]);
+  Serial.println(buf);
 }
 
 void updateLeds() {
   unsigned long now = millis();
-  // 起動アニメの間はそのまま出す
-  if (bootLevel(0, now - bootStart) >= 0) {
-    for (int i = 0; i < NUM_LEDS; i++) {
-      shown[i] = bootLevel(i, now - bootStart);
-      analogWrite(ledPins[i], (int)shown[i]);
+  // 起動アニメの間はそのまま出す (終わったらフラグを落とし、millis() 一周での再発火を防ぐ)
+  if (bootActive) {
+    if (bootLevel(0, now - bootStart) >= 0) {
+      for (int i = 0; i < NUM_LEDS; i++) {
+        shown[i] = bootLevel(i, now - bootStart);
+        analogWrite(ledPins[i], (int)shown[i]);
+      }
+      return;
     }
-    return;
+    bootActive = false;
   }
   // 波紋: 操作した LED から端まで全部に広げる (1 つ離れるごとに RIPPLE_SPREAD % ずつ弱く)。
   // 割り当て先が動いていない (D) LED を操作した時は、その LED と同じ INACTIVE_TOUCH から広げる (真ん中より隣が明るくならないように)
@@ -506,6 +516,7 @@ void setup() {
   unsigned long now = millis();
   idleSince = now;
   bootStart = now;   // 起動アニメは updateLeds の中で時間に合わせて出す (その間も値は送る)
+  bootActive = true;
   for (int i = 0; i < NUM_LEDS; i++) touched[i] = now - (unsigned long)TOUCH_MS;
 }
 

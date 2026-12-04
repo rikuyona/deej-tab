@@ -174,7 +174,22 @@ websocket_port: {cls.port}
             with self.assertRaises(Exception):
                 await asyncio.wait_for(ws.recv(), 3)
             self.assertEqual(ws.close_code, 1008)
+            # 拡張機能用 / も外部サイト Origin を拒否し、chrome-extension:// は許可する
+            ws_ext_bad = await connect(f"ws://127.0.0.1:{self.port}/", origin="https://evil.example")
+            with self.assertRaises(Exception):
+                await asyncio.wait_for(ws_ext_bad.recv(), 3)
+            self.assertEqual(ws_ext_bad.close_code, 1008)
+            ext_ok = Client(await connect(f"ws://127.0.0.1:{self.port}/", origin="chrome-extension://abcdefghijklmnop"))
+            await ext_ok.wait(lambda m: m["type"] == "slots")
+            await ext_ok.ws.close()
         self.run_async(go())
+
+    def test_04b_rejects_dns_rebinding_host(self):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/appicon/discord.exe",
+                                     headers={"Host": f"evil.example:{self.port}", "Sec-Fetch-Site": "same-origin"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        self.assertEqual(e.exception.code, 403)
 
     def test_05_ui_initial_messages(self):
         async def go():

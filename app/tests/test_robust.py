@@ -442,10 +442,14 @@ class ClosedLoopTest(unittest.TestCase):
     def test_broadcast_after_loop_closed(self):
         app = d.DeejTab(make_config(), d.DummyAudio, system=False)
         app.loop = asyncio.new_event_loop()
+        app.obs.loop = app.loop
         app.loop.close()
         app.broadcast({"type": "enabled", "value": False})
         app.broadcast_ui({"type": "ping"})
         app.send_tab(1, 0.5)
+        app.obs.set_volume("mic", 0.5)
+        app.obs.restore()
+        app.obs.reconnect()
         app.shutdown()
         self.assertTrue(app.stop.is_set())
 

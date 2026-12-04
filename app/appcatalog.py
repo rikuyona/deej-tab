@@ -224,20 +224,23 @@ def audio_processes():
     import comtypes
     from pycaw.pycaw import AudioUtilities
     comtypes.CoInitialize()
-    result = {}
-    for s in AudioUtilities.GetAllSessions():
-        try:
-            if s.Process is None:
-                continue
-            name = s.Process.name().lower()
+    try:
+        result = {}
+        for s in AudioUtilities.GetAllSessions():
             try:
-                path = s.Process.exe()
+                if s.Process is None:
+                    continue
+                name = s.Process.name().lower()
+                try:
+                    path = s.Process.exe()
+                except Exception:
+                    path = None
+                result.setdefault(name, path)
             except Exception:
-                path = None
-            result.setdefault(name, path)
-        except Exception:
-            pass
-    return result
+                pass
+        return result
+    finally:
+        comtypes.CoUninitialize()
 
 
 def start_menu_dirs():
@@ -267,41 +270,44 @@ def installed_apps():
     from comtypes.persist import IPersistFile
     from comtypes.shelllink import IShellLinkW, ShellLink
     comtypes.CoInitialize()
-    windir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
-    result = {}
-    for base in start_menu_dirs():
-        for lnk in glob.glob(os.path.join(base, "**", "*.lnk"), recursive=True):
-            title = os.path.splitext(os.path.basename(lnk))[0]
-            if JUNK_RE.search(title):
-                continue
-            try:
-                link = comtypes.client.CreateObject(ShellLink, interface=IShellLinkW)
-                link.QueryInterface(IPersistFile).Load(lnk, 0)
-                target = link.GetPath(0)
-                args = link.GetArguments()
-                icon = link.GetIconLocation()
-            except Exception:
-                continue
-            if not target or not target.lower().endswith(".exe"):
-                continue
-            if os.path.normcase(target).startswith(windir):
-                continue
-            exe = os.path.basename(target).lower()
-            path = target
-            if exe == "update.exe":
-                sq = squirrel_target(target, args)
-                if not sq:
+    try:
+        windir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
+        result = {}
+        for base in start_menu_dirs():
+            for lnk in glob.glob(os.path.join(base, "**", "*.lnk"), recursive=True):
+                title = os.path.splitext(os.path.basename(lnk))[0]
+                if JUNK_RE.search(title):
                     continue
-                path, exe = sq
-            elif JUNK_RE.search(exe[:-4]):
-                continue
-            if exe in HIDDEN:
-                continue
-            icon_loc = (icon[0], icon[1]) if icon and icon[0] else None
-            # 同じ exe に複数のショートカットがあれば、名前が短いほう (本体のことが多い)
-            if exe not in result or len(title) < len(result[exe][0]):
-                result[exe] = (title, path if path and os.path.exists(path) else None, icon_loc)
-    return result
+                try:
+                    link = comtypes.client.CreateObject(ShellLink, interface=IShellLinkW)
+                    link.QueryInterface(IPersistFile).Load(lnk, 0)
+                    target = link.GetPath(0)
+                    args = link.GetArguments()
+                    icon = link.GetIconLocation()
+                except Exception:
+                    continue
+                if not target or not target.lower().endswith(".exe"):
+                    continue
+                if os.path.normcase(target).startswith(windir):
+                    continue
+                exe = os.path.basename(target).lower()
+                path = target
+                if exe == "update.exe":
+                    sq = squirrel_target(target, args)
+                    if not sq:
+                        continue
+                    path, exe = sq
+                elif JUNK_RE.search(exe[:-4]):
+                    continue
+                if exe in HIDDEN:
+                    continue
+                icon_loc = (icon[0], icon[1]) if icon and icon[0] else None
+                # 同じ exe に複数のショートカットがあれば、名前が短いほう (本体のことが多い)
+                if exe not in result or len(title) < len(result[exe][0]):
+                    result[exe] = (title, path if path and os.path.exists(path) else None, icon_loc)
+        return result
+    finally:
+        comtypes.CoUninitialize()
 
 
 # ---------------------------------------------------------------- まとめ

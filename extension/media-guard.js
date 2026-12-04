@@ -42,9 +42,31 @@
     holdTimer = null;
     held.clear();
   };
+  // 制御中だけ DOM の追加を監視する (普段は負荷をかけず、追加されたノードだけ確認する)
+  const applyNode = (node) => {
+    if (node instanceof HTMLMediaElement) apply(node);
+    else if (node instanceof Element) node.querySelectorAll('video, audio').forEach(apply);
+  };
+  let observing = false;
+  const observer = new MutationObserver((mutations) => {
+    if (target === null) return;
+    for (const m of mutations) m.addedNodes.forEach(applyNode);
+  });
+  const startObserving = () => {
+    if (observing) return;
+    observing = true;
+    // 読み込みの最初は documentElement がまだないことがあるので document を見る
+    observer.observe(document, { childList: true, subtree: true });
+  };
+  const stopObserving = () => {
+    if (!observing) return;
+    observing = false;
+    observer.disconnect();
+  };
   const applyAll = () => {
     if (target === null) return;
     stopHolding();
+    startObserving();
     document.querySelectorAll('video, audio').forEach(apply);
     for (const r of refs) {
       const el = r.deref();
@@ -55,6 +77,7 @@
   const reset = () => {
     target = null;
     stopHolding();
+    stopObserving();
     for (const r of refs) {
       const el = r.deref();
       if (el && site.has(el)) nativeSet(el, site.get(el));
@@ -105,12 +128,10 @@
     if (this instanceof HTMLMediaElement) onPlay(this);
     return nativePlay.apply(this, args);
   };
-  // autoplay など play() を通らない再生と、あとから足された要素
+  // autoplay など play() を通らない再生
   document.addEventListener('play', (e) => {
     if (e.target instanceof HTMLMediaElement) onPlay(e.target);
   }, true);
-  // 読み込みの最初は documentElement がまだないことがあるので document を見る
-  new MutationObserver(applyAll).observe(document, { childList: true, subtree: true });
 
   // 返事がないまま (拡張機能が答えない) 時間がたったら、もう待たない
   let told = false;

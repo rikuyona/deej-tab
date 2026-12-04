@@ -485,7 +485,8 @@ class LedProtocolTest(unittest.TestCase):
         """ファームウェアの既定値・受け取る範囲が leds.py と同じか"""
         import re
         path = os.path.join(os.path.dirname(__file__), "..", "..", "firmware", "deej-6ch-led", "deej-6ch-led.ino")
-        src = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
         defaults = {k: int(v) for k, v in re.findall(r"^long (\w+) = (\d+);", src, re.M)}
         want = {k: round(v * 100) if k in leds.FLOAT_PARAMS else v for k, v in leds.PARAMS.items()}
         self.assertEqual(defaults, want)
@@ -845,8 +846,10 @@ class ControllerIdTest(unittest.TestCase):
         self.assertFalse(self.app.ui_status()["missing"])
 
     def test_firmware_sends_id(self):
-        ino = open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                                "firmware", "deej-6ch-led", "deej-6ch-led.ino"), encoding="utf-8").read()
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                            "firmware", "deej-6ch-led", "deej-6ch-led.ino")
+        with open(path, encoding="utf-8") as f:
+            ino = f.read()
         self.assertIn('"@ID|%s|%s|%08lX"', ino)
         self.assertTrue(d.ID_RE.match("@ID|deej-6ch-led|1.3|%08X" % 0x1D01))
 
@@ -878,9 +881,52 @@ class HotkeyTest(unittest.TestCase):
         self.assertEqual(winsys.parse_hotkey("Shift + F5"), (winsys.MOD_SHIFT, 0x74))
         self.assertEqual(winsys.parse_hotkey("f13"), (0, 0x7C))
         self.assertIsNone(winsys.parse_hotkey(""))
-        for bad in ("p", "ctrl+", "hyper+p", "ctrl+nosuchkey", "f5"):
+        for bad in ("p", "ctrl+", "hyper+p", "ctrl+nosuchkey", "f5", "ctrl+あ"):
             with self.assertRaises(ValueError, msg=bad):
                 winsys.parse_hotkey(bad)
+
+    def test_conflict_not_saved(self):
+        """重複するショートカットは config.yaml に保存せずにエラーを返す"""
+        import asyncio
+        c = make_config()
+        c.add_profile("ゲーム")
+        app = d.DeejTab(c, d.DummyAudio, system=False)
+        app.broadcast = lambda m: None
+        app.broadcast_ui = lambda m: None
+        asyncio.run(app.ui_command(None, {"type": "set_hotkey", "name": "pause", "value": "ctrl+alt+p"}))
+        with self.assertRaisesRegex(ValueError, "2 か所"):
+            asyncio.run(app.ui_command(None, {"type": "set_hotkey", "name": "profile:ゲーム", "value": "ctrl+alt+p"}))
+        self.assertEqual(c.profiles["ゲーム"]["hotkey"], "")
+        c.load()
+        self.assertEqual(c.profiles["ゲーム"]["hotkey"], "")
+
+    def test_led_audio_error_does_not_mark_serial_broken(self):
+        """オーディオ側の一時エラーで LED 送信を broken にしない (書き込み失敗時だけ broken)"""
+        class FlakyAudio(d.DummyAudio):
+            def has_session(self, name):
+                raise RuntimeError("transient COM error")
+
+        class GoodPort:
+            def __init__(self):
+                self.written = []
+            def write(self, b):
+                self.written.append(b)
+
+        class BrokenPort:
+            def write(self, b):
+                raise OSError("write timeout")
+
+        c = make_config()
+        app = d.DeejTab(c, FlakyAudio, system=False)
+        app.broadcast = lambda m: None
+        app._led_state = app.new_led_state()
+        with self.assertRaises(RuntimeError):
+            app.update_leds(GoodPort(), FlakyAudio())
+        self.assertFalse(app._led_state["broken"])
+        app._led_state = app.new_led_state()
+        with self.assertLogs(d.log, "WARNING"):
+            app.update_leds(BrokenPort(), d.DummyAudio())
+        self.assertTrue(app._led_state["broken"])
 
     def test_normalize(self):
         self.assertEqual(winsys.normalize_hotkey("Alt+Ctrl+P"), "ctrl+alt+p")

@@ -207,7 +207,7 @@ class HandleLineTest(unittest.TestCase):
         self.assertEqual(self.app.levels, [1.0] * 6)
 
     def test_bad_lines_are_ignored(self):
-        for bad in ("", "abc", "1|2|", "5000|1", "1||2", "-1|3"):
+        for bad in ("", "abc", "1|2|", "5000|1", "1|5000", "0|0|0|1024|0|0", "1||2", "-1|3"):
             self.app.handle_line(bad, self.audio)
         self.assertEqual(self.app.levels, [])
 
