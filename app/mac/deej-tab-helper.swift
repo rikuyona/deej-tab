@@ -25,6 +25,7 @@ import Foundation
 // MARK: - 出力
 
 let outLock = NSLock()
+let errLock = NSLock()
 
 func emit(_ obj: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []) else { return }
@@ -35,7 +36,57 @@ func emit(_ obj: [String: Any]) {
 }
 
 func logError(_ s: String) {
+    errLock.lock()
     FileHandle.standardError.write(("deej-tab-helper: " + s + "\n").data(using: .utf8)!)
+    errLock.unlock()
+}
+
+/// Core Audio のリアルタイムスレッドと安全に Float を共有する (ロックフリー・メモリ確保なし)
+final class AtomicFloat {
+    private let storage: UnsafeMutablePointer<Int32>
+
+    init(_ value: Float = 0) {
+        storage = .allocate(capacity: 1)
+        storage.initialize(to: Int32(bitPattern: value.bitPattern))
+    }
+
+    deinit {
+        storage.deinitialize(count: 1)
+        storage.deallocate()
+    }
+
+    func load() -> Float {
+        let bits = OSAtomicAdd32Barrier(0, storage)
+        return Float(bitPattern: UInt32(bitPattern: bits))
+    }
+
+    func store(_ value: Float) {
+        let newBits = Int32(bitPattern: value.bitPattern)
+        while true {
+            let oldBits = OSAtomicAdd32Barrier(0, storage)
+            if OSAtomicCompareAndSwap32Barrier(oldBits, newBits, storage) { return }
+        }
+    }
+
+    func exchange(_ value: Float) -> Float {
+        let newBits = Int32(bitPattern: value.bitPattern)
+        while true {
+            let oldBits = OSAtomicAdd32Barrier(0, storage)
+            if OSAtomicCompareAndSwap32Barrier(oldBits, newBits, storage) {
+                return Float(bitPattern: UInt32(bitPattern: oldBits))
+            }
+        }
+    }
+
+    func maxStore(_ value: Float) {
+        while true {
+            let oldBits = OSAtomicAdd32Barrier(0, storage)
+            let oldVal = Float(bitPattern: UInt32(bitPattern: oldBits))
+            if value <= oldVal { return }
+            let newBits = Int32(bitPattern: value.bitPattern)
+            if OSAtomicCompareAndSwap32Barrier(oldBits, newBits, storage) { return }
+        }
+    }
 }
 
 struct Fail: Error, CustomStringConvertible {
@@ -247,17 +298,17 @@ final class Tap {
     var tapID = unknownObject
     var aggregateID = unknownObject
     var procID: AudioDeviceIOProcID?
-    // 音を処理するスレッドと共有する値 (Float の読み書きだけなので鍵はかけない)
-    var target: Float      // かける倍率 (0〜1)
-    var current: Float     // 今かけている倍率 (target へ少しずつ寄せる。急に変えるとプツッと鳴る)
-    var peak: Float = 0    // 前に読まれてからの最大の音の大きさ
+    // 音を処理するスレッドと共有する値 (AtomicFloat でロックフリーに受け渡す)
+    let target: AtomicFloat    // かける倍率 (0〜1)
+    var current: Float         // 今かけている倍率 (音を処理するスレッドだけで使う。急に変えるとプツッと鳴る)
+    let peak = AtomicFloat(0)  // 前に読まれてからの最大の音の大きさ
 
     init(label: String, processes: [AudioObjectID], global: Bool, muted: Bool, gain: Float) {
         self.label = label
         self.processes = processes
         self.global = global
         self.muted = muted
-        self.target = gain
+        self.target = AtomicFloat(gain)
         self.current = gain
     }
 
@@ -323,8 +374,7 @@ final class Tap {
     }
 
     func takePeak() -> Float {
-        let p = peak
-        peak = 0
+        let p = peak.exchange(0)
         return p.isFinite ? min(p, 1) : 0
     }
 
@@ -365,13 +415,13 @@ final class Tap {
         let frames = min(left.1, right.1)
         guard frames > 0 else { return }
         let g0 = current
-        let g1 = target
-        var p = peak
+        let g1 = target.load()
+        var p: Float = 0
         if !muted {
             for i in 0..<frames {
                 p = max(p, abs(left.0[i * left.2]), abs(right.0[i * right.2]))
             }
-            peak = p
+            peak.maxStore(p)
             return
         }
         let outL = Tap.channel(0, outs)
@@ -390,7 +440,7 @@ final class Tap {
             }
         }
         current = g1
-        peak = p
+        peak.maxStore(p)
     }
 }
 
@@ -484,7 +534,7 @@ final class Engine {
         for (app, ids) in groups {
             let g = gain(app)
             if let tap = volumeTaps[app] {
-                tap.target = g
+                tap.target.store(g)
                 continue
             }
             if g >= 0.9999 || recentlyFailed("vol:" + app) { continue }

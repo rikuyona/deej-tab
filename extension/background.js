@@ -518,12 +518,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, info) => {
 
 async function snapshot() {
   const tabs = {};
-  for (const [s, t] of Object.entries(assignments)) {
+  for (const [s, tabId] of Object.entries(assignments)) {
     try {
-      const tab = await chrome.tabs.get(t);
-      tabs[s] = { id: t, title: tab.title, favIconUrl: tab.favIconUrl, windowId: tab.windowId };
+      const tab = await chrome.tabs.get(tabId);
+      tabs[s] = { id: tabId, title: tab.title, favIconUrl: tab.favIconUrl, windowId: tab.windowId };
     } catch {
-      tabs[s] = { id: t, title: t('closedTab') };
+      tabs[s] = { id: tabId, title: t('closedTab') };
     }
   }
   return {

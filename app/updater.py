@@ -104,20 +104,26 @@ def fetch_releases(version):
         return json.load(r)
 
 
-def download(release, folder, progress=None, opener=urllib.request.urlopen):
+def download(release, folder, progress=None, opener=None):
     """release のファイルを folder に落とし、大きさと SHA-256 が合えばそのパスを返す。
     progress(0〜100) で進み具合を知らせる。合わなければ消して UpdateError"""
     if not release.get("url") or not release.get("sha256"):
         raise UpdateError("このファイルは確かめられないので、ダウンロードのページから入れてください")
+    raw_name = str(release.get("name") or "")
+    name = os.path.basename(raw_name)
+    if not name or name != raw_name or name in (".", ".."):
+        raise UpdateError("ファイル名が不正です")
     os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, release["name"])
+    path = os.path.join(folder, name)
     part = path + ".part"
     h = hashlib.sha256()
     got = 0
     size = release.get("size") or 0
     try:
         req = urllib.request.Request(release["url"], headers={"User-Agent": "deej-tab"})
-        with opener(req, timeout=TIMEOUT) as r, open(part, "wb") as f:
+        resp = (urllib.request.urlopen(req, timeout=TIMEOUT, context=ssl_context())
+                if opener is None else opener(req, timeout=TIMEOUT))
+        with resp as r, open(part, "wb") as f:
             while True:
                 chunk = r.read(CHUNK)
                 if not chunk:

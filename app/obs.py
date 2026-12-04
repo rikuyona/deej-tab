@@ -56,25 +56,29 @@ class ObsClient:
     def find(self, name):
         """小文字の名前から、OBS の本当のソース名を探す"""
         name = name.lower()
-        for n in self.inputs:
+        for n in list(self.inputs):
             if n.lower() == name:
                 return n
         return None
 
-    def set_volume(self, name, v):
+    def _call(self, fn, *args):
+        """asyncio ループに処理を頼む。ループが止まった後 (終了中など) は何もしない"""
         if self.loop is None:
             return
-        self.loop.call_soon_threadsafe(self._queue, name, v)
+        try:
+            self.loop.call_soon_threadsafe(fn, *args)
+        except RuntimeError:
+            pass
+
+    def set_volume(self, name, v):
+        self._call(self._queue, name, v)
 
     def restore(self):
         """最初に変える前の音量に戻す"""
-        if self.loop is None:
-            return
-        self.loop.call_soon_threadsafe(self._restore)
+        self._call(self._restore)
 
     def reconnect(self):
-        if self.loop is not None:
-            self.loop.call_soon_threadsafe(self._kick)
+        self._call(self._kick)
 
     def status(self):
         s = self.settings()
@@ -110,6 +114,9 @@ class ObsClient:
     async def _flush(self):
         try:
             while self.pending:
+                if self.ws is None:
+                    self.pending.clear()
+                    break
                 name, mul = self.pending.popitem()
                 self.inputs[name] = mul
                 try:
@@ -173,6 +180,8 @@ class ObsClient:
                 err = f"OBS との通信に失敗: {e}"
             self.ws = None
             self.inputs = {}
+            self.original.clear()
+            self.pending.clear()
             self._set_state(False, err)
             if err != last_error:
                 log.warning("OBS: %s", err)

@@ -23,7 +23,7 @@ WM_HOTKEY, WM_APP, WM_QUIT = 0x0312, 0x8000, 0x0012
 
 
 def key_code(key):
-    if len(key) == 1 and key.isalnum():
+    if len(key) == 1 and key.isascii() and key.isalnum():
         return ord(key.upper())
     if key.startswith("numpad") and key[6:].isdigit() and len(key) == 7:
         return 0x60 + int(key[6])

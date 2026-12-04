@@ -1168,7 +1168,13 @@ function renderLevels() {
     meter.classList.toggle('chasing', has && Math.abs(fillPos - p * 100) > 1.5);
     meter.querySelector('.fill').style.clipPath = `inset(${100 - fillPos}% 0 0 0)`;
     meter.querySelector('.knob').style.bottom = pos + '%';
-    meter.querySelector('.pct').innerHTML = has ? `${vol}<small>%</small>` : '—';
+    const pctEl = meter.querySelector('.pct');
+    const pctKey = has ? String(vol) : '';
+    // 値が変わった時だけ書き換える (20Hz での不要な DOM 更新と i18nObserver の再走を防ぐ)
+    if (pctEl.dataset.v !== pctKey) {
+      pctEl.dataset.v = pctKey;
+      pctEl.innerHTML = has ? `${vol}<small>%</small>` : '—';
+    }
     // ピックアップ待ち: スライダーをここまで動かすと効き始める
     const pk = state.pickup[String(i)];
     let mark = meter.querySelector('.pickup');
@@ -1828,6 +1834,7 @@ function openProfilePanel(name, anchor) {
   document.body.appendChild(el);
   pop = { el, kind: 'profile', index: -1, refresh: () => {} };
   placePop(el, anchor, 340);
+  let pendingRename = null;
   const render = () => {
     if (name === null) {
       el.innerHTML = `<h3>プロファイルを追加</h3>
@@ -1847,8 +1854,11 @@ function openProfilePanel(name, anchor) {
       input.focus();
       return;
     }
-    const p = state.profiles.find((x) => x.name === name);
+    const p = state.profiles.find((x) => x.name === name)
+      || (pendingRename && state.profiles.find((x) => x.name === pendingRename));
     if (!p) { closePop(); return; }
+    name = p.name;
+    pendingRename = null;
     const apps = p.auto_apps.map((a) => `<span>${esc(state.appsByExe[a]?.name || a)}<button data-a="${esc(a)}" aria-label="外す">✕</button></span>`).join('');
     el.innerHTML = `<h3>プロファイル「${esc(p.name)}」</h3>
       <div class="line"><input class="text" id="pp-rename" maxlength="24" value="${esc(p.name)}" aria-label="名前"><button class="btn" id="pp-rename-btn">名前を変更</button></div>
@@ -1868,7 +1878,7 @@ function openProfilePanel(name, anchor) {
     el.querySelectorAll('.sys').forEach((e) => { e.hidden = !state.system; });
     el.querySelector('#pp-rename-btn').addEventListener('click', () => {
       const v = el.querySelector('#pp-rename').value.trim();
-      if (v && v !== name) { send({ type: 'profile_rename', name, new: v }); name = v; }
+      if (v && v !== name) { pendingRename = v; send({ type: 'profile_rename', name, new: v }); }
     });
     el.querySelectorAll('.apps button').forEach((b) => b.addEventListener('click', () => {
       send({ type: 'profile_update', name, auto_apps: p.auto_apps.filter((a) => a !== b.dataset.a) });
